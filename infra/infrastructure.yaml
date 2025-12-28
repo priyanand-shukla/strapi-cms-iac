@@ -1,0 +1,296 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Strapi ECS Fargate Infrastructure
+
+Parameters:
+  VpcCIDR:
+    Type: String
+    Default: 10.0.0.0/16
+  PublicSubnet1CIDR:
+    Type: String
+    Default: 10.0.1.0/24
+  PublicSubnet2CIDR:
+    Type: String
+    Default: 10.0.2.0/24
+
+Resources:
+  ### VPC and Networking ###
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCIDR
+      EnableDnsHostnames: true
+      Tags: [{Key: Name, Value: strapi-vpc}]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref VPC
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags: [{Key: Name, Value: public-rt}]
+  DefaultPublicRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet1CIDR
+      AvailabilityZone: !Select [ 0, !GetAZs "" ]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: public-subnet-1}]
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: !Ref PublicSubnet2CIDR
+      AvailabilityZone: !Select [ 1, !GetAZs "" ]
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: Name, Value: public-subnet-2}]
+  # Associate public subnets with the route table
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+  ### Security Groups ###
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP to ALB
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+  ECSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow ALB to ECS
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 1337
+          ToPort: 1337
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+
+  ### ECS Cluster ###
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: demo-strapi-cluster
+
+  ### ECR Repository ###
+  ECRRepo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: demo-strapi-app
+
+  ### S3 Bucket for Media ###
+  StrapiMediaBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "demo-strapi-media-${AWS::AccountId}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          IgnorePublicAcls: true
+          BlockPublicPolicy: false
+          RestrictPublicBuckets: false
+
+  StrapiMediaBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StrapiMediaBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PublicReadGetObject
+            Effect: Allow
+            Principal: "*"
+            Action: s3:GetObject
+            Resource: !Sub "${StrapiMediaBucket.Arn}/*"
+
+
+  ### IAM Roles ###
+  # ECS Task Execution Role (for pulling image & logs)
+  EcsTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ecsTaskExecutionRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+  # ECS Task Role (for the container, needs S3 access)
+  EcsTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: ecsTaskRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StrapiS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource: !Sub "${StrapiMediaBucket.Arn}/*"
+
+  ### Log Group ###
+  StrapiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/strapi
+      RetentionInDays: 7
+
+  ### Load Balancer ###
+  StrapiALB:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: strapi-alb
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      SecurityGroups: [!Ref ALBSecurityGroup]
+      Scheme: internet-facing
+      LoadBalancerAttributes:
+        - Key: idle_timeout.timeout_seconds
+          Value: '60'
+  StrapiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: strapi-tg
+      Port: 1337
+      Protocol: HTTP
+      VpcId: !Ref VPC
+      TargetType: ip
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+  StrapiListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref StrapiALB
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref StrapiTargetGroup
+
+  ### ECS Task Definition ###
+  StrapiTaskDef:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: demo-strapi-task
+      Cpu: '512'
+      Memory: '1024'
+      NetworkMode: awsvpc
+      ExecutionRoleArn: !GetAtt EcsTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt EcsTaskRole.Arn
+      RequiresCompatibilities: [FARGATE]
+      ContainerDefinitions:
+        - Name: strapi
+          Image: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/demo-strapi-app:latest"
+          PortMappings:
+            - ContainerPort: 1337
+              Protocol: tcp
+          Environment:
+            # These environment vars are for Strapi and AWS S3
+            - Name: NODE_ENV
+              Value: production
+            - Name: DATABASE_CLIENT
+              Value: sqlite
+            - Name: DATABASE_FILENAME
+              Value: .tmp/data.db
+            - Name: AWS_ACCESS_KEY_ID
+              Value: <YOUR_AWS_ACCESS_KEY_ID>
+            - Name: AWS_ACCESS_SECRET
+              Value: <YOUR_AWS_SECRET_ACCESS_KEY>
+            - Name: AWS_REGION
+              Value: !Ref "AWS::Region"
+            - Name: AWS_BUCKET
+              Value: !Ref StrapiMediaBucket
+            - Name: APP_KEYS
+              Value: <RANDOM_KEYS>
+            - Name: API_TOKEN_SALT
+              Value: <RANDOM_SALT>
+            - Name: ADMIN_JWT_SECRET
+              Value: <RANDOM_SECRET>
+            - Name: JWT_SECRET
+              Value: <RANDOM_SECRET>
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: /ecs/strapi
+              awslogs-region: !Ref "AWS::Region"
+              awslogs-stream-prefix: ecs
+
+  ### ECS Service ###
+  StrapiService:
+    Type: AWS::ECS::Service
+    DependsOn: StrapiListener
+    Properties:
+      ServiceName: demo-strapi-service
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref StrapiTaskDef
+      DesiredCount: 1
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          SecurityGroups: [!Ref ECSSecurityGroup]
+          Subnets:
+            - !Ref PublicSubnet1
+            - !Ref PublicSubnet2
+      LoadBalancers:
+        - ContainerName: strapi
+          ContainerPort: 1337
+          TargetGroupArn: !Ref StrapiTargetGroup
+
+Outputs:
+  ALBDNSName:
+    Description: DNS name of the Strapi ALB
+    Value: !GetAtt StrapiALB.DNSName
+  ECSClusterName:
+    Description: ECS Cluster name
+    Value: !Ref ECSCluster
+  ECSServiceName:
+    Description: ECS Service name
+    Value: !Ref StrapiService
+  ECRRepoUri:
+    Description: ECR repository URI
+    Value: !GetAtt ECRRepo.RepositoryUri
+  S3BucketName:
+    Description: S3 bucket for media
+    Value: !Ref StrapiMediaBucket
