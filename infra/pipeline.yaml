@@ -1,115 +1,131 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Strapi CodePipeline
+Description: Strapi CI/CD Pipeline (Free Tier Friendly)
 
 Parameters:
   GitHubConnectionArn:
     Type: String
-    Description: CodeStar Connection ARN for GitHub
   GitHubRepo:
     Type: String
-    Default: your-user/demo-strapi
-    Description: GitHub owner/repo for the Strapi code
   GitHubBranch:
     Type: String
     Default: main
-    Description: Branch to deploy
+  ClusterName:
+    Type: String
+  ServiceName:
+    Type: String
+  ECRUri:
+    Type: String
 
 Resources:
-  CodePipelineRole:
+  Artifacts:
+    Type: AWS::S3::Bucket
+
+  PipelineRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: StrapiCodePipelineRole
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal: { Service: codepipeline.amazonaws.com }
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AWSCodePipelineFullAccess
-        - arn:aws:iam::aws:policy/AWSCodeBuildAdminAccess
-        - arn:aws:iam::aws:policy/AmazonECSTaskExecutionRolePolicy
-        - arn:aws:iam::aws:policy/AdministratorAccess
+      Policies:
+        - PolicyName: PipelinePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: '*'
+                Resource: '*'
 
-  StrapiPipeline:
-    Type: AWS::CodePipeline::Pipeline
-    Properties:
-      RoleArn: !GetAtt CodePipelineRole.Arn
-      Stages:
-        - Name: Source
-          Actions:
-            - Name: SourceAction
-              ActionTypeId:
-                Category: Source
-                Owner: AWS
-                Provider: CodeStarSourceConnection
-                Version: '1'
-              OutputArtifacts:
-                - Name: SourceOutput
-              Configuration:
-                ConnectionArn: !Ref GitHubConnectionArn
-                FullRepositoryId: !Ref GitHubRepo
-                BranchName: !Ref GitHubBranch
-                DetectChanges: true
-              RunOrder: 1
-        - Name: Build
-          Actions:
-            - Name: BuildAction
-              ActionTypeId:
-                Category: Build
-                Owner: AWS
-                Provider: CodeBuild
-                Version: '1'
-              InputArtifacts:
-                - Name: SourceOutput
-              OutputArtifacts:
-                - Name: BuildOutput
-              Configuration:
-                ProjectName: !Ref StrapiCodeBuild
-              RunOrder: 1
-        - Name: Deploy
-          Actions:
-            - Name: DeployAction
-              ActionTypeId:
-                Category: Deploy
-                Owner: AWS
-                Provider: ECS
-                Version: '1'
-              InputArtifacts:
-                - Name: BuildOutput
-              Configuration:
-                ClusterName: !ImportValue StrapiClusterName
-                ServiceName: !ImportValue StrapiServiceName
-              RunOrder: 1
-
-  StrapiCodeBuild:
-    Type: AWS::CodeBuild::Project
-    Properties:
-      Name: StrapiCodeBuild
-      Source:
-        Type: CODEPIPELINE
-      Artifacts:
-        Type: CODEPIPELINE
-      Environment:
-        ComputeType: BUILD_GENERAL1_SMALL
-        PrivilegedMode: true  # needed for Docker
-        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
-        Type: LINUX_CONTAINER
-      ServiceRole: !GetAtt CodeBuildRole.Arn
-
-  CodeBuildRole:
+  BuildRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: StrapiCodeBuildRole
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Principal: { Service: codebuild.amazonaws.com }
             Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AdministratorAccess
+      Policies:
+        - PolicyName: BuildPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:PutImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:BatchGetImage
+                  - logs:*
+                  - s3:*
+                Resource: '*'
 
-Outputs:
-  PipelineName:
-    Value: !Ref StrapiPipeline
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Artifacts: { Type: CODEPIPELINE }
+      Source: { Type: CODEPIPELINE }
+      Environment:
+        Type: LINUX_CONTAINER
+        Image: aws/codebuild/standard:7.0
+        ComputeType: BUILD_GENERAL1_SMALL
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: REPO_URI
+            Value: !Ref ECRUri
+      ServiceRole: !GetAtt BuildRole.Arn
+
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      RoleArn: !GetAtt PipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref Artifacts
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: 1
+              OutputArtifacts: [{ Name: SourceOut }]
+              Configuration:
+                ConnectionArn: !Ref GitHubConnectionArn
+                FullRepositoryId: !Ref GitHubRepo
+                BranchName: !Ref GitHubBranch
+                DetectChanges: true
+
+        - Name: Build
+          Actions:
+            - Name: BuildPush
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: 1
+              InputArtifacts: [{ Name: SourceOut }]
+              OutputArtifacts: [{ Name: BuildOut }]
+              Configuration:
+                ProjectName: !Ref BuildProject
+
+        - Name: Deploy
+          Actions:
+            - Name: ECS
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: ECS
+                Version: 1
+              InputArtifacts: [{ Name: BuildOut }]
+              Configuration:
+                ClusterName: !Ref ClusterName
+                ServiceName: !Ref ServiceName
+                FileName: imagedefinitions.json
